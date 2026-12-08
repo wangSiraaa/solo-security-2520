@@ -36,6 +36,7 @@ python3 demo.py
 3. 新单首问前已有一件欠最后一段：它保持 `writing` 并阻塞新预约；不能清格，也不能算作已释放；只有超过明确的半件期限后 `reap` 才释放。
 4. `onwrite` 对照：空问不占格，两个凭单持有者竞争唯一格，后到首段收到客满错误。
 5. 8 个进程并发争抢 1 个格时，恰好 1 个成功、7 个得到 `CABINET_FULL`。
+6. 跨班两件（甲/乙）：封样端独立核岗位、回避与安全库存，从真实封样入口看到待办/占位变化，已封走件按原回执核。
 
 演示后的本地状态保留在：
 
@@ -44,7 +45,8 @@ demo-run/
 ├── two-terminals/
 ├── single-slot/
 ├── partial-blocks/
-└── onwrite/
+├── onwrite/
+└── cross-shift/
 ```
 
 可反复查看，例如：
@@ -143,16 +145,66 @@ python3 -m anon_station inspect --state "$STATE"
 | `reserved` | 已受理的有期限占位，尚无正文 | 是 |
 | `writing` | 已写入若干段，仍缺段，可能是半件 | 是 |
 | `complete` | 片段齐全，等待最终签收 | 是 |
+| `sealed` | 已由独立终核人封样，暂存格已释放 | 否（记录仍可按原回执核） |
 | `delivered` | 已最终签收并交出成件 | 持有关系已释放，记录仍可见，格子可循环或显式清理 |
 | `expired` / `abandoned` | 预约或半件超过明确期限，`reap` 后释放 | 清理后否 |
 
 关键错误码：
 
 - `CABINET_FULL`（退出码 3）：预约模式首问时已满，或无状态模式首段原子分格时已满。
+- `SAFETY_STOCK_RESERVED`（退出码 3）：取格会跌破安全库存，为合格来件保留空位而拒绝。
 - `REPORT_CHANNEL_MISMATCH`（退出码 4）：回报外层通道名与签名见证不一致。
 - `INVALID_TOKEN`（退出码 4）：领位条/凭单/见证伪造或过期。
 - `CONFLICT` / `SEGMENT_CONFLICT` / `SLOT_NOT_RELEASABLE`（退出码 5）。
+- `SEAL_BLOCKED`（退出码 5）：终核人岗位不符或回避未通过，阻止封样。
+- `REVIEW_SEAT_FULL`（退出码 5）：本班独立复核席已占满。
+- `TRANSFER_REQUIRES_SUPERVISOR_VACATED`（退出码 5）：原监督未离席，晚传件不能转交。
 - `CHANNEL_MIGRATION_REQUIRED`（退出码 7）：见证来自另一通道且本单未迁移。
+
+## 收件端与留样端
+
+接收端记录**实际经办范围**与**样件状态依据**；留样端独立核**岗位、回避、安全库存**，从真实封样入口真的封样、阻止封样或为合格件保留空位。
+
+- **实际经办（handling）**：`ask`/`write`/`migrate`/`deliver` 可带 `--operator <实名>`，逐条记入活动单（`inspect --json` 的 `orders[].handling` / `participants` / `custody_actors`）。经办人一律是真实人名，通道名、出口名、`system` 都不算。
+- **样件状态依据（status_basis）**：由已记片段、明确期限与经办日志推导，说明哪件仍暂存、缺哪些段。
+- **活动单（activity_sheet）**：`inspect --json` 的 `activity_sheet` 汇总 `pending_orders`、`free_slots_now`、`assignable_slots_now`、`safety_stock`、`review_locks`、`review_queue`、`supervisor_seat`。
+- **岗位（register-post）**：`--post intake|verifier|supervisor`。只有 `verifier` 能终核/封样。调岗只改以后接案权限，**不会擦去**过去经办。
+- **回避（recusal）**：某件原交接的经办人（`accept`/`write`/`migrate`/`deliver`）不能终核该件；调岗、替岗都不解除回避。
+- **独立复核席（lock-review-seat）**：可为片段齐全件预锁一名独立复核人，占复核容量（`--independent-review-seats`）而不占暂存格。
+- **候查格（queue-review-seat）**：容量不足时把晚传件排入 waiting-review，不动已锁的独立席。
+- **原监督离席（set-supervisor` / `vacate-supervisor`）**：需等原监督离席，晚传件才能 `transfer-review` 转交。
+- **封样（seal）**：从真实封样入口执行；成功则释放暂存格并记入 `retention.sealed`，返回 `occupancy.before/after` 显示待办与占位变化；不合格则 `SEAL_BLOCKED`（占用不变）。
+- **按原回执核（verify-receipt）**：已封走件即便格子已循环，仍按记录的 `package_sha256` 核验。
+- **安全库存（--safety-stock N）**：至少留 N 个可取格给合格来件；取格会跌破时 `SAFETY_STOCK_RESERVED`。
+
+### 跨班示例（两件恰好跨班）
+
+```bash
+STATE=/tmp/anon-cross
+rm -rf "$STATE"
+python3 -m anon_station init --state "$STATE" --slots 2 \
+  --reservation-ttl 999999 --partial-ttl 999999 --independent-review-seats 1
+python3 -m anon_station register-post --state "$STATE" --actor 夜班 --post intake
+python3 -m anon_station register-post --state "$STATE" --actor 复核甲 --post verifier
+python3 -m anon_station register-post --state "$STATE" --actor 复核乙 --post verifier
+python3 -m anon_station register-post --state "$STATE" --actor 原监 --post supervisor
+python3 -m anon_station set-supervisor --state "$STATE" --actor 原监
+# ... ask/write 甲与乙（都 --operator 夜班）...
+# 提前锁甲的独立复核席；乙排入候查格
+python3 -m anon_station lock-review-seat --state "$STATE" --rid <甲> --verifier 复核甲
+python3 -m anon_station queue-review-seat --state "$STATE" --rid <乙> \
+  --needs-reviewer 复核乙 --requires-supervisor-vacated
+# 现场核人准时封甲（封样入口直接显示 occupancy.before/after）
+python3 -m anon_station seal --state "$STATE" --rid <甲> --operator 复核甲 --verifier 复核甲 --lock-id <甲>
+# 原监督离席后，乙可转交
+python3 -m anon_station vacate-supervisor --state "$STATE" --actor 原监
+python3 -m anon_station transfer-review --state "$STATE" --rid <乙> --verifier 复核乙
+python3 -m anon_station seal --state "$STATE" --rid <乙> --operator 复核乙 --verifier 复核乙
+python3 -m anon_station verify-receipt --state "$STATE" --rid <甲>
+python3 -m anon_station verify-receipt --state "$STATE" --rid <乙>
+```
+
+完整步骤见 `demo.py` 场景 5 与 `tests/test_station.py` 的留样端用例。
 
 ## 无逐人状态模式
 

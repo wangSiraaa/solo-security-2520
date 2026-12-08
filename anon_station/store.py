@@ -22,6 +22,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "reservation_ttl_seconds": 3600,
     "partial_ttl_seconds": 86400,
     "witness_ttl_seconds": 600,
+    # Retention end: keep this many staging cells available for qualified
+    # incoming items. 0 preserves the historical admission behaviour.
+    "safety_stock": 0,
+    # How long a pre-locked independent review seat stays valid (implementer's
+    # choice; one shift by default).
+    "review_lock_ttl_seconds": 3600,
+    # How many independent review locks may be held at once. This models the
+    # scarce "independent waiting seat" available on a given shift.
+    "independent_review_seats": 32,
 }
 
 
@@ -95,10 +104,21 @@ class Store:
         reservation_ttl_seconds: int = 3600,
         partial_ttl_seconds: int = 86400,
         witness_ttl_seconds: int = 600,
+        safety_stock: int = 0,
+        review_lock_ttl_seconds: int = 3600,
+        independent_review_seats: int = 32,
         force: bool = False,
     ) -> "Store":
         if slots < 1:
             raise StateError("a cabinet must have at least one slot", slots=slots)
+        if safety_stock < 0:
+            raise StateError("safety stock cannot be negative", safety_stock=safety_stock)
+        if int(safety_stock) >= int(slots):
+            raise StateError(
+                "safety stock must leave at least one assignable cell",
+                safety_stock=safety_stock,
+                slots=slots,
+            )
         if policy not in {"reservation", "onwrite"}:
             raise StateError("unknown policy", policy=policy)
         store = cls(root)
@@ -120,6 +140,9 @@ class Store:
                 "reservation_ttl_seconds": int(reservation_ttl_seconds),
                 "partial_ttl_seconds": int(partial_ttl_seconds),
                 "witness_ttl_seconds": int(witness_ttl_seconds),
+                "safety_stock": int(safety_stock),
+                "review_lock_ttl_seconds": int(review_lock_ttl_seconds),
+                "independent_review_seats": int(independent_review_seats),
             }
         )
         write_json_atomic(store.config_path, config)
@@ -130,6 +153,13 @@ class Store:
                 for index in range(1, int(slots) + 1)
             ],
             "orders": {},
+            # Retention-end state: pre-locked review seats, the roster of
+            # authorised verifiers, the queue of items awaiting a scarce
+            # independent review seat, and the append-only seal ledger.
+            "review_locks": {},
+            "review_queue": [],
+            "roles": {},
+            "retention": {"sealed": [], "seal_events": []},
         }
         write_json_atomic(store.cabinet_path, cabinet)
         store.deliveries_dir.mkdir(parents=True, exist_ok=True)

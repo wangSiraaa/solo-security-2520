@@ -292,11 +292,251 @@ class StationTest(unittest.TestCase):
             env=self.env,
             text=True,
             capture_output=True,
-            timeout=60,
+            timeout=90,
         )
         if proc.returncode != 0:
             self.fail(f"demo failed\nstdout={proc.stdout}\nstderr={proc.stderr}")
         self.assertIn("DEMO PASSED", proc.stdout)
+
+    # ------------------------------------------------------------------
+    # Retention end: real-person handling, recusal, posts, review seats
+    # ------------------------------------------------------------------
+
+    def _make_complete_item(self, channel: str, operator: str, segments: int = 1) -> str:
+        witness = self.witness(channel, f"{channel}.json")
+        ticket = self.root / f"{channel}-ticket.json"
+        code, _ = self.cli(
+            "ask", "--witness", witness, "--segments", str(segments),
+            "--operator", operator, "--ticket-out", ticket,
+        )
+        self.assertEqual(code, 0)
+        for index in range(segments):
+            code, _ = self.cli(
+                "write", "--ticket-file", ticket, "--witness", witness,
+                "--index", str(index), "--data", f"{channel}{index};",
+                "--operator", operator,
+            )
+            self.assertEqual(code, 0)
+        code, status = self.cli("inspect", "--json")
+        self.assertEqual(code, 0)
+        return next(o["rid"] for o in status["orders"] if o["bound_channel"] == channel)
+
+    def test_receiving_end_records_real_participants_and_status_basis(self) -> None:
+        self.init("--slots", 1)
+        rid = self._make_complete_item("ch", "夜班")
+        code, status = self.cli("inspect", "--json")
+        self.assertEqual(code, 0)
+        order = next(o for o in status["orders"] if o["rid"] == rid)
+        self.assertEqual(order["participants"], ["夜班"])
+        self.assertEqual(order["custody_actors"], ["夜班"])
+        self.assertTrue(order["status_basis"]["staged"])
+        self.assertEqual(order["state"], "complete")
+        # The activity sheet explains who participated and which item is staged.
+        sheet = status["activity_sheet"]
+        self.assertEqual(sheet["pending_count"], 1)
+        self.assertEqual(sheet["pending_orders"][0]["rid"], rid)
+
+    def test_recusal_survives_post_change_and_blocks_seal(self) -> None:
+        self.init("--slots", 1)
+        self.cli("register-post", "--actor", "夜班", "--post", "intake")
+        self.cli("register-post", "--actor", "复核甲", "--post", "verifier")
+        rid = self._make_complete_item("ch", "夜班")
+
+        # Promote the handler to verifier: future intake authority only.
+        code, promote = self.cli("register-post", "--actor", "夜班", "--post", "verifier")
+        self.assertEqual(code, 0)
+        self.assertEqual(promote["previous_post"], "intake")
+
+        # Past custody is not erased: sealing by the same person is blocked.
+        code, blocked = self.cli(
+            "seal", "--rid", rid, "--operator", "夜班", "--verifier", "夜班"
+        )
+        self.assertEqual(code, 5)
+        self.assertEqual(blocked["code"], "SEAL_BLOCKED")
+        self.assertEqual(blocked["reason"], "actor handled this item's original handover and must recuse")
+        self.assertEqual(blocked["occupancy"]["after"], blocked["occupancy"]["before"])
+
+        # An independent, unconflicted verifier seals it successfully.
+        code, sealed = self.cli(
+            "seal", "--rid", rid, "--operator", "复核甲", "--verifier", "复核甲"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(sealed["action"], "sealed")
+        self.assertTrue(sealed["slot_released"])
+        self.assertEqual(sealed["occupancy"]["after"]["free_slots"], 1)
+        # Earlier boundary: after a valid seal, a later recusal discovery does
+        # not invalidate the sealed item's acceptance.
+        code, receipt = self.cli("verify-receipt", "--rid", rid)
+        self.assertEqual(code, 0)
+        self.assertTrue(receipt["sealed"])
+
+    def test_verifier_post_required_and_unknown_post_is_rejected(self) -> None:
+        self.init("--slots", 1)
+        self.cli("register-post", "--actor", "夜班", "--post", "intake")
+        self.cli("register-post", "--actor", "复核甲", "--post", "verifier")
+        rid = self._make_complete_item("ch", "夜班")
+        # A verifier may seal; an intake-only person may not.
+        code, blocked = self.cli(
+            "seal", "--rid", rid, "--operator", "复核甲", "--verifier", "夜班"
+        )
+        self.assertEqual(code, 5)
+        self.assertEqual(blocked["code"], "SEAL_BLOCKED")
+        code, ok = self.cli(
+            "seal", "--rid", rid, "--operator", "复核甲", "--verifier", "复核甲"
+        )
+        self.assertEqual(code, 0)
+
+    def test_only_one_independent_review_seat_queues_the_late_item(self) -> None:
+        self.init(
+            "--slots", 2, "--reservation-ttl", "999999", "--partial-ttl", "999999",
+            "--independent-review-seats", 1,
+        )
+        self.cli("register-post", "--actor", "夜班", "--post", "intake")
+        self.cli("register-post", "--actor", "复核甲", "--post", "verifier")
+        self.cli("register-post", "--actor", "复核乙", "--post", "verifier")
+        self.cli("register-post", "--actor", "原监", "--post", "supervisor")
+        self.cli("set-supervisor", "--actor", "原监")
+
+        rid_a = self._make_complete_item("chA", "夜班")
+        rid_b = self._make_complete_item("chB", "夜班")
+
+        code, lock_a = self.cli("lock-review-seat", "--rid", rid_a, "--verifier", "复核甲")
+        self.assertEqual(code, 0)
+        self.assertFalse(lock_a["reserves_staging_cell"])
+
+        code, full = self.cli("lock-review-seat", "--rid", rid_b, "--verifier", "复核乙")
+        self.assertEqual(code, 5)
+        self.assertEqual(full["code"], "REVIEW_SEAT_FULL")
+
+        code, queued = self.cli(
+            "queue-review-seat", "--rid", rid_b, "--needs-reviewer", "复核乙",
+            "--requires-supervisor-vacated",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(queued["queue_entry"]["state"], "waiting")
+
+        # Seal A on time via the real seal entry; occupancy changes are visible.
+        code, seal_a = self.cli(
+            "seal", "--rid", rid_a, "--operator", "复核甲", "--verifier", "复核甲",
+            "--lock-id", rid_a,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(set(seal_a["occupancy"]["before"]["pending_rids"]), {rid_a, rid_b})
+        self.assertEqual(seal_a["occupancy"]["after"]["pending_rids"], [rid_b])
+        self.assertEqual(seal_a["occupancy"]["after"]["free_slots"], 1)
+
+        # Transfer B is refused while the original supervisor is still seated.
+        code, refused = self.cli("transfer-review", "--rid", rid_b, "--verifier", "复核乙")
+        self.assertEqual(code, 5)
+        self.assertEqual(refused["code"], "TRANSFER_REQUIRES_SUPERVISOR_VACATED")
+
+        code, vacated = self.cli("vacate-supervisor", "--actor", "原监")
+        self.assertEqual(code, 0)
+        self.assertEqual(vacated["transferable_queue"], [rid_b])
+
+        code, transfer = self.cli("transfer-review", "--rid", rid_b, "--verifier", "复核乙")
+        self.assertEqual(code, 0)
+        self.assertEqual(transfer["lock"]["origin"], "transferred_from_waiting_queue")
+
+        code, seal_b = self.cli("seal", "--rid", rid_b, "--operator", "复核乙", "--verifier", "复核乙")
+        self.assertEqual(code, 0)
+        self.assertEqual(seal_b["occupancy"]["after"]["pending_rids"], [])
+        self.assertEqual(seal_b["occupancy"]["after"]["free_slots"], 2)
+
+        # Both sealed items verify from their original receipts afterwards.
+        code, receipt_a = self.cli("verify-receipt", "--rid", rid_a)
+        code, receipt_b = self.cli("verify-receipt", "--rid", rid_b)
+        self.assertTrue(receipt_a["sealed"] and receipt_b["sealed"])
+
+    def test_delegation_grants_temporary_authority_and_ending_it_keeps_history(self) -> None:
+        self.init("--slots", 1)
+        self.cli("register-post", "--actor", "夜班", "--post", "intake")
+        self.cli("register-post", "--actor", "复核乙", "--post", "verifier")
+        rid = self._make_complete_item("ch", "夜班")
+
+        # A handler cannot verify even under a temporary substitution.
+        code, deleg = self.cli(
+            "delegate-post", "--actor", "夜班", "--post", "verifier", "--duration", "100000"
+        )
+        self.assertEqual(code, 0)
+        code, blocked = self.cli(
+            "seal", "--rid", rid, "--operator", "夜班", "--verifier", "夜班"
+        )
+        self.assertEqual(code, 5)
+        self.assertEqual(blocked["code"], "SEAL_BLOCKED")
+
+        # An unconflicted verifier seals it.
+        code, sealed = self.cli(
+            "seal", "--rid", rid, "--operator", "复核乙", "--verifier", "复核乙"
+        )
+        self.assertEqual(code, 0)
+
+        # Ending a substitution only retires the permission; handling persists.
+        code, ended = self.cli("end-delegation", "--actor", "夜班")
+        self.assertEqual(code, 0)
+        self.assertEqual(ended["count"], 1)
+        code, status = self.cli("inspect", "--json")
+        order = next(o for o in status["orders"] if o["rid"] == rid)
+        self.assertIn("夜班", order["custody_actors"])
+        self.assertTrue(order["sealed"])
+
+    def test_safety_stock_reserves_empty_cell_for_qualified_item(self) -> None:
+        self.init("--slots", 2, "--safety-stock", 1)
+        w1 = self.witness("c1", "w1.json")
+        w2 = self.witness("c2", "w2.json")
+
+        code, first = self.cli("ask", "--witness", w1, "--segments", "1", "--operator", "甲")
+        self.assertEqual(code, 0, first)
+
+        # Taking a second cell would drop below the safety-stock margin.
+        code, blocked = self.cli("ask", "--witness", w2, "--segments", "1", "--operator", "乙")
+        self.assertEqual(code, 3)
+        self.assertEqual(blocked["code"], "SAFETY_STOCK_RESERVED")
+        self.assertEqual(blocked["safety_stock"], 1)
+        self.assertEqual(blocked["assignable_slots_now"], 1)
+
+    def test_delivered_item_can_still_be_sealed_at_retention_end(self) -> None:
+        self.init("--slots", 1)
+        self.cli("register-post", "--actor", "夜班", "--post", "intake")
+        self.cli("register-post", "--actor", "复核甲", "--post", "verifier")
+        witness = self.witness("ch")
+        ticket = self.root / "ticket.json"
+        self.cli("ask", "--witness", witness, "--segments", "1", "--operator", "夜班",
+                 "--ticket-out", ticket)
+        self.cli("write", "--ticket-file", ticket, "--witness", witness,
+                 "--index", "0", "--data", "x", "--operator", "夜班")
+        code, delivered = self.cli(
+            "deliver", "--ticket-file", ticket, "--signoff", "值班", "--operator", "夜班"
+        )
+        self.assertEqual(code, 0, delivered)
+        rid = delivered["rid"]
+        # Delivery and sealing are distinct; the retained sample can be sealed.
+        code, sealed = self.cli(
+            "seal", "--rid", rid, "--operator", "复核甲", "--verifier", "复核甲"
+        )
+        self.assertEqual(code, 0, sealed)
+        self.assertEqual(sealed["action"], "sealed")
+        code, receipt = self.cli("verify-receipt", "--rid", rid)
+        self.assertEqual(code, 0, receipt)
+        self.assertTrue(receipt["sealed"])
+        self.assertTrue(receipt["receipt_match"])
+
+    def test_half_item_status_basis_reports_which_segments_missing(self) -> None:
+        self.init("--slots", 1, "--partial-ttl", "60")
+        witness = self.witness("ch")
+        ticket = self.root / "ticket.json"
+        self.cli("ask", "--witness", witness, "--segments", "3", "--operator", "夜班",
+                 "--ticket-out", ticket)
+        self.cli("write", "--ticket-file", ticket, "--witness", witness,
+                 "--index", "0", "--data", "0", "--operator", "夜班")
+        code, status = self.cli("inspect", "--json")
+        self.assertEqual(code, 0)
+        order = next(o for o in status["orders"])
+        basis = order["status_basis"]
+        self.assertTrue(basis["staged"])
+        self.assertEqual(basis["state"], "writing")
+        self.assertEqual(basis["missing_indexes"], [1, 2])
+        self.assertIn("夜班", order["custody_actors"])
 
 
 if __name__ == "__main__":

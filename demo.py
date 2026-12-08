@@ -551,6 +551,204 @@ def scenario_stateless_contrast(base: Path) -> None:
     show(state)
 
 
+def scenario_cross_shift_review(base: Path) -> None:
+    heading("场景 5：两件恰好跨班；封样端独立核岗位、回避与安全库存；实际入口可见占用变化")
+    state = base / "cross-shift"
+    state.mkdir(parents=True)
+    # Two staging cells: A (ordinary, must seal this shift) and B (late, still
+    # owes a different reviewer). The night shift has only ONE independent
+    # review seat, which is pre-locked for A; B must wait in the 候查 cell.
+    run_cli(
+        state,
+        "init",
+        "--slots",
+        2,
+        "--reservation-ttl",
+        999999,
+        "--partial-ttl",
+        999999,
+        "--independent-review-seats",
+        1,
+    )
+
+    # Roster of real people. 夜班 is the night proofreader who accepted and
+    # wrote both items; she therefore has custody over them and can never be
+    # their final verifier.
+    for actor, post in (
+        ("夜班", "intake"),
+        ("复核甲", "verifier"),
+        ("复核乙", "verifier"),
+        ("原监", "supervisor"),
+    ):
+        run_cli(state, "register-post", "--actor", actor, "--post", post)
+    run_cli(state, "set-supervisor", "--actor", "原监")
+
+    w_a = state / "witness-A.json"
+    w_b = state / "witness-B.json"
+    t_a = state / "ticket-A.json"
+    t_b = state / "ticket-B.json"
+    roundtrip(state, "line-A", w_a)
+    roundtrip(state, "line-B", w_b)
+
+    # ---- 甲：当日必须封走的普通件（夜班经办，复核甲独立复核） ----
+    ask_a = run_cli(
+        state, "ask", "--witness", w_a, "--segments", 2, "--operator", "夜班",
+        "--ticket-out", t_a,
+    )
+    check(ask_a["activity"]["handlers"] == ["夜班"], "活动单记录：甲的实际经办是夜班（实名）")
+    run_cli(state, "write", "--ticket-file", t_a, "--witness", w_a,
+            "--index", 0, "--data", "甲0;", "--operator", "夜班")
+    run_cli(state, "write", "--ticket-file", t_a, "--witness", w_a,
+            "--index", 1, "--data", "甲1", "--operator", "夜班")
+    inspect1 = run_cli(state, "inspect", "--json")
+    rid_a = next(o["rid"] for o in inspect1["orders"] if o["bound_channel"] == "line-A")
+    basis_a = next(o["status_basis"] for o in inspect1["orders"] if o["rid"] == rid_a)
+    check(basis_a["state"] == "complete" and basis_a["staged"] is True,
+          "活动单说明：甲片段齐全、仍暂存待封样")
+
+    # ---- 乙：迟传、尚欠另一名复核人；夜班仅剩一个独立等候格 ----
+    ask_b = run_cli(
+        state, "ask", "--witness", w_b, "--segments", 2, "--operator", "夜班",
+        "--ticket-out", t_b,
+    )
+    run_cli(state, "write", "--ticket-file", t_b, "--witness", w_b,
+            "--index", 0, "--data", "乙0;", "--operator", "夜班")
+    run_cli(state, "write", "--ticket-file", t_b, "--witness", w_b,
+            "--index", 1, "--data", "乙1", "--operator", "夜班")
+    inspect2 = run_cli(state, "inspect", "--json")
+    rid_b = next(o["rid"] for o in inspect2["orders"] if o["bound_channel"] == "line-B")
+    check(inspect2["activity_sheet"]["pending_count"] == 2,
+          "两件都仍暂存：活动单 pending=2")
+
+    # 提前锁定甲的独立复核席（唯一独立等候格给甲）。
+    lock_a = run_cli(state, "lock-review-seat", "--rid", rid_a, "--verifier", "复核甲")
+    check(lock_a["ok"] is True and lock_a["reserves_staging_cell"] is False,
+          "提前锁定甲的独立复核席；它占复核容量、不占暂存格")
+
+    seat_full = run_cli(
+        state, "lock-review-seat", "--rid", rid_b, "--verifier", "复核乙",
+        expect=5,
+    )
+    check(seat_full["code"] == "REVIEW_SEAT_FULL",
+          "夜班只有一个独立等候格；乙不能再锁定复核席")
+    queued = run_cli(
+        state, "queue-review-seat", "--rid", rid_b, "--needs-reviewer", "复核乙",
+        "--requires-supervisor-vacated",
+    )
+    check(queued["queue_entry"]["state"] == "waiting",
+          "给乙留一个候查格（waiting-review），不动甲已锁的独立复核席")
+
+    # 现场核人准时封甲：从真实封样入口看待办与占位如何变化。
+    seal_a = run_cli(state, "seal", "--rid", rid_a, "--operator", "复核甲",
+                     "--verifier", "复核甲", "--lock-id", rid_a)
+    check(seal_a["action"] == "sealed" and seal_a["slot_released"] is True,
+          "复核甲准时独立封样甲；暂存格释放")
+    check(
+        set(seal_a["occupancy"]["before"]["pending_rids"]) == {rid_a, rid_b}
+        and seal_a["occupancy"]["after"]["pending_rids"] == [rid_b]
+        and seal_a["occupancy"]["after"]["free_slots"] == 1,
+        "封样入口本身显示：待办从两件降为一件，空出一格",
+    )
+    check(
+        seal_a["occupancy"]["before"]["slot_state"] == "complete"
+        and seal_a["occupancy"]["after"]["slot_state"] == "sealed",
+        "封样入口显示该格状态 complete -> sealed",
+    )
+    # 甲可按原回执核。
+    receipt_a = run_cli(state, "verify-receipt", "--rid", rid_a)
+    check(receipt_a["sealed"] is True and receipt_a["package_sha256"] == seal_a["package_sha256"],
+          "已封走的甲照常可按原回执核")
+
+    # 晚传转交乙：原监督仍在席时不能转交。
+    too_early = run_cli(
+        state, "transfer-review", "--rid", rid_b, "--verifier", "复核乙", expect=5,
+    )
+    check(too_early["code"] == "TRANSFER_REQUIRES_SUPERVISOR_VACATED",
+          "原监督尚未离席，乙不能转交给复核乙")
+    vacated = run_cli(state, "vacate-supervisor", "--actor", "原监")
+    check(vacated["transferable_queue"] == [rid_b], "原监督离席后，乙才可转交")
+    transfer_b = run_cli(state, "transfer-review", "--rid", rid_b, "--verifier", "复核乙")
+    check(transfer_b["lock"]["origin"] == "transferred_from_waiting_queue",
+          "乙从候查格转为真正独立复核席（复核乙）")
+    seal_b = run_cli(state, "seal", "--rid", rid_b, "--operator", "复核乙",
+                     "--verifier", "复核乙")
+    check(
+        seal_b["action"] == "sealed"
+        and seal_b["occupancy"]["after"]["pending_rids"] == []
+        and seal_b["occupancy"]["after"]["free_slots"] == 2,
+        "乙也封样；封样入口显示待办清空、两格都空",
+    )
+    receipt_b = run_cli(state, "verify-receipt", "--rid", rid_b)
+    check(receipt_b["sealed"] is True, "已封走的乙同样可按原回执核")
+
+    # ---- 第一次合法封样之后，只变现有的经办来路（调岗）。 ----
+    # 夜班原为 intake，经办了甲/乙；现在调岗为 verifier。调岗只改以后的接案
+    # 权限，不能擦去过去的经办——夜班仍不能终核她经办过的样件。
+    promote = run_cli(state, "register-post", "--actor", "夜班", "--post", "verifier")
+    check(promote["previous_post"] == "intake" and promote["post"] == "verifier",
+          "第一次合法封样之后，只把夜班调岗：intake -> verifier")
+
+    # 再造一件由夜班经办的合格件，试图让调岗后的夜班自己终核 -> 阻止封样。
+    w_c = state / "witness-C.json"
+    t_c = state / "ticket-C.json"
+    roundtrip(state, "line-C", w_c)
+    run_cli(state, "ask", "--witness", w_c, "--segments", 1, "--operator", "夜班",
+            "--ticket-out", t_c)
+    run_cli(state, "write", "--ticket-file", t_c, "--witness", w_c,
+            "--index", 0, "--data", "丙0", "--operator", "夜班")
+    inspect3 = run_cli(state, "inspect", "--json")
+    rid_c = next(o["rid"] for o in inspect3["orders"] if o["bound_channel"] == "line-C")
+    blocked = run_cli(state, "seal", "--rid", rid_c, "--operator", "夜班",
+                      "--verifier", "夜班", expect=5)
+    check(blocked["code"] == "SEAL_BLOCKED",
+          "调岗后夜班不能终核自己经办过的件")
+    check(blocked.get("reason") == "actor handled this item's original handover and must recuse",
+          "阻止理由明确：过去经办仍在回避范围内")
+    check(blocked["occupancy"]["after"] == blocked["occupancy"]["before"],
+          "阻止封样时占用不变：不凭空释放或占用格子")
+
+    # 已实封的认可仍有效：甲/乙回执核验在阻止之后依然成立。
+    check(
+        run_cli(state, "verify-receipt", "--rid", rid_a)["receipt_match"] is True
+        and run_cli(state, "verify-receipt", "--rid", rid_b)["receipt_match"] is True,
+        "新发现回避并阻止封样后，此前已实封的甲/乙认可仍然有效",
+    )
+
+    # ---- 恢复经办以后只让替岗许可结束。 ----
+    # 给夜班一个限时替岗（delegate）为 verifier——这是临时的经办来路改变，
+    # 不是改写她的 base post，也不擦去她已经记下的经办。
+    deleg = run_cli(state, "delegate-post", "--actor", "夜班", "--post", "verifier",
+                    "--duration", 100000)
+    check(deleg["ok"] is True, "给夜班限定时替岗为 verifier（临时来路）")
+    # 即便在替岗期内，夜班仍不能终核自己经办过的丙（回避优先于替岗）。
+    still_blocked = run_cli(state, "seal", "--rid", rid_c, "--operator", "夜班",
+                            "--verifier", "夜班", expect=5)
+    check(still_blocked["code"] == "SEAL_BLOCKED",
+          "替岗期内也回避：夜班仍不能终核自己经办过的丙")
+    # 由与该件无涉的复核乙合法封样丙。
+    seal_c = run_cli(state, "seal", "--rid", rid_c, "--operator", "复核乙",
+                     "--verifier", "复核乙")
+    check(seal_c["action"] == "sealed", "由无冲突的复核乙独立封样丙（合法）")
+    check(
+        seal_c["occupancy"]["before"]["pending_rids"] == [rid_c]
+        and seal_c["occupancy"]["after"]["pending_rids"] == [],
+        "第三次封样入口显示：丙由暂存变为待办清空",
+    )
+    # 只结束夜班的替岗许可：经办记录与已实封的丙都保留。
+    end = run_cli(state, "end-delegation", "--actor", "夜班")
+    check(end["count"] == 1, "恢复经办以后只让替岗许可结束")
+    post_after = run_cli(state, "inspect", "--json")
+    c_order = next(o for o in post_after["orders"] if o["rid"] == rid_c)
+    check("夜班" in c_order["custody_actors"] and c_order["sealed"] is True,
+          "替岗结束只收回许可；夜班对丙的经办与丙的封样记录都仍在")
+    # 夜班回到 base post（intake），经办范围未被擦去；回执仍可核。
+    back = run_cli(state, "inspect", "--json")
+    check(back["activity_sheet"]["sealed_count"] >= 1, "已封样件在活动单中持续可见")
+    check(run_cli(state, "verify-receipt", "--rid", rid_c)["sealed"] is True,
+          "替岗结束后丙仍可按原回执核")
+    show(state)
+
+
 def main() -> int:
     demo_root = ROOT / "demo-run"
     if demo_root.exists():
@@ -564,6 +762,7 @@ def main() -> int:
     scenario_single_slot_channel(demo_root)
     scenario_half_item_not_released(demo_root)
     scenario_stateless_contrast(demo_root)
+    scenario_cross_shift_review(demo_root)
 
     print("\n" + "#" * 78)
     print(f"DEMO PASSED — {CHECKS} 项行为断言全部通过；状态保留在 {demo_root}")
